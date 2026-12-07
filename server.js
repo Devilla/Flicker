@@ -1,10 +1,10 @@
 const express = require("express");
 const http = require("http");
-const fs = require("fs");
 const path = require("path");
 const bcrypt = require("bcryptjs");
 const jwt = require("jsonwebtoken");
 const { Server } = require("socket.io");
+const store = require("./store");
 
 const PORT = process.env.PORT || 3000;
 const JWT_SECRET = process.env.JWT_SECRET || "dev-secret-change-me";
@@ -13,20 +13,10 @@ if (process.env.NODE_ENV === "production" && JWT_SECRET === "dev-secret-change-m
   process.exit(1);
 }
 const MAX_STRIKES = 3; // NSFW strikes before a permanent ban
-const DATA_DIR = path.join(__dirname, "data");
-const USERS_FILE = path.join(DATA_DIR, "users.json");
-const REPORTS_FILE = path.join(DATA_DIR, "reports.json");
-
-fs.mkdirSync(DATA_DIR, { recursive: true });
-const readJson = (f, d) => {
-  try { return JSON.parse(fs.readFileSync(f, "utf8")); } catch { return d; }
-};
-const writeJson = (f, v) => fs.writeFileSync(f, JSON.stringify(v, null, 2));
-
-let users = readJson(USERS_FILE, {}); // username(lowercase) -> user
-let reports = readJson(REPORTS_FILE, []);
-const saveUsers = () => writeJson(USERS_FILE, users);
-const saveReports = () => writeJson(REPORTS_FILE, reports);
+let users = {}; // username(lowercase) -> user; loaded from storage in main()
+const logErr = (what) => (err) => console.error(`${what} failed:`, err.message);
+const saveUser = (u) => store.saveUser(u).catch(logErr("saveUser"));
+const addReport = (r) => store.addReport(r).catch(logErr("addReport"));
 
 const publicUser = (u) => ({ id: u.id, username: u.username, age: u.age, bio: u.bio });
 
@@ -57,7 +47,13 @@ app.post("/api/signup", async (req, res) => {
     strikes: 0,
     banned: false,
   };
-  saveUsers();
+  try {
+    await store.saveUser(users[key]);
+  } catch (err) {
+    delete users[key];
+    console.error("signup save failed:", err.message);
+    return res.status(500).json({ error: "Could not create account, please try again" });
+  }
   res.json({ token: sign(users[key]), user: publicUser(users[key]) });
 });
 
@@ -72,6 +68,43 @@ app.post("/api/login", async (req, res) => {
 
 const sign = (u) => jwt.sign({ id: u.id, username: u.username }, JWT_SECRET, { expiresIn: "12h" });
 const userById = (id) => Object.values(users).find((u) => u.id === id);
+
+// ---------- ICE / TURN ----------
+// STUN alone fails for many users behind strict NATs. Configure a TURN service with either:
+//   METERED_DOMAIN + METERED_API_KEY   (fetches short-lived credentials from Metered), or
+//   TURN_URLS (comma separated) + TURN_USERNAME + TURN_CREDENTIAL   (any TURN server, e.g. coturn)
+let iceCache = { at: 0, servers: null };
+async function getIceServers() {
+  if (iceCache.servers && Date.now() - iceCache.at < 10 * 60 * 1000) return iceCache.servers;
+  let servers = [{ urls: "stun:stun.l.google.com:19302" }];
+  try {
+    if (process.env.METERED_DOMAIN && process.env.METERED_API_KEY) {
+      const r = await fetch(`https://${process.env.METERED_DOMAIN}/api/v1/turn/credentials?apiKey=${encodeURIComponent(process.env.METERED_API_KEY)}`);
+      if (!r.ok) throw new Error(`Metered responded ${r.status}`);
+      servers = await r.json();
+    } else if (process.env.TURN_URLS) {
+      servers.push({
+        urls: process.env.TURN_URLS.split(",").map((x) => x.trim()),
+        username: process.env.TURN_USERNAME,
+        credential: process.env.TURN_CREDENTIAL,
+      });
+    }
+  } catch (err) {
+    console.error("TURN setup failed, falling back to STUN only:", err.message);
+    return servers.length ? [{ urls: "stun:stun.l.google.com:19302" }] : servers;
+  }
+  iceCache = { at: Date.now(), servers };
+  return servers;
+}
+
+app.get("/api/ice", (req, res) => {
+  try {
+    jwt.verify((req.headers.authorization || "").replace(/^Bearer /, ""), JWT_SECRET);
+  } catch {
+    return res.status(401).json({ error: "unauthorized" });
+  }
+  getIceServers().then((iceServers) => res.json({ iceServers }));
+});
 
 // ---------- Realtime ----------
 const server = http.createServer(app);
@@ -129,19 +162,18 @@ function strike(offenderId, source, details) {
   const u = userById(offenderId);
   if (!u) return;
   u.strikes += 1;
-  reports.push({ at: new Date().toISOString(), offender: u.username, source, details });
-  saveReports();
+  addReport({ at: new Date().toISOString(), offender: u.username, source, details });
   const off = online.get(offenderId);
   if (u.strikes >= MAX_STRIKES) {
     u.banned = true;
-    saveUsers();
+    saveUser(u);
     endCall(offenderId, "A user was removed for sharing inappropriate content.");
     if (off) {
       off.socket.emit("banned");
       off.socket.disconnect(true);
     }
   } else {
-    saveUsers();
+    saveUser(u);
     endCall(offenderId, `Call ended: inappropriate content detected (strike ${u.strikes}/${MAX_STRIKES}).`);
     if (off) off.socket.emit("strike", { strikes: u.strikes, max: MAX_STRIKES });
   }
@@ -202,8 +234,7 @@ io.on("connection", (socket) => {
     const peerId = state()?.peer;
     if (!peerId) return;
     const off = userById(peerId);
-    reports.push({ at: new Date().toISOString(), offender: off?.username, source: `manual:${me.username}`, details: { reason: String(reason || "").slice(0, 300) } });
-    saveReports();
+    addReport({ at: new Date().toISOString(), offender: off?.username, source: `manual:${me.username}`, details: { reason: String(reason || "").slice(0, 300) } });
     endCall(me.id, "Call ended after your report. Thank you.");
   });
 
@@ -217,4 +248,7 @@ io.on("connection", (socket) => {
   });
 });
 
-server.listen(PORT, () => console.log(`Video dating app on http://localhost:${PORT}`));
+store.init().then(() => {
+  users = store.getUsers();
+  server.listen(PORT, () => console.log(`Video dating app on http://localhost:${PORT}`));
+}).catch((err) => { console.error("Failed to start:", err); process.exit(1); });

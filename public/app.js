@@ -6,7 +6,7 @@ let pendingCandidates = [], inCall = false, pendingInvite = null;
 const NSFW_THRESHOLD = 0.7;     // Porn + Hentai probability that counts as a hit
 const HITS_REQUIRED = 2;        // consecutive hits before reporting (reduces false positives)
 const SCAN_MS = 1500;
-const ICE = { iceServers: [{ urls: "stun:stun.l.google.com:19302" }] }; // add a TURN server for production
+let iceServers = [{ urls: "stun:stun.l.google.com:19302" }]; // replaced by /api/ice (adds TURN when configured)
 
 function toast(msg, ms = 4000) {
   const t = $("toast"); t.textContent = msg; t.hidden = false;
@@ -42,6 +42,10 @@ $("auth-form").onsubmit = async (e) => {
 async function enterLobby() {
   show("auth", false); show("lobby", true); show("logout-btn", true);
   connectSocket();
+  fetch("/api/ice", { headers: { Authorization: `Bearer ${token}` } })
+    .then((r) => (r.ok ? r.json() : null))
+    .then((d) => { if (d?.iceServers?.length) iceServers = d.iceServers; })
+    .catch(() => {});
   try {
     localStream = await navigator.mediaDevices.getUserMedia({ video: { width: 640, height: 480 }, audio: true });
     $("local").srcObject = localStream;
@@ -138,7 +142,7 @@ async function startCall(peer, initiator) {
   $("remote-label").textContent = `${peer.username}, ${peer.age}`;
   $("remote").classList.add("blurred"); $("blur-note").classList.remove("hidden");
 
-  pc = new RTCPeerConnection(ICE);
+  pc = new RTCPeerConnection({ iceServers });
   localStream.getTracks().forEach((t) => pc.addTrack(t, localStream));
   pc.ontrack = (e) => { $("remote").srcObject = e.streams[0]; startScanning(); };
   pc.onicecandidate = (e) => e.candidate && socket.emit("signal", { candidate: e.candidate });
