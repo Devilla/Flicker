@@ -7,7 +7,7 @@ const jwt = require("jsonwebtoken");
 const { Server } = require("socket.io");
 const { AccessToken, RoomServiceClient } = require("livekit-server-sdk");
 const store = require("./store");
-const { createModerator } = require("./moderator");
+const { createScanner, createModerator } = require("./moderator");
 
 const PORT = process.env.PORT || 3000;
 const JWT_SECRET = process.env.JWT_SECRET || "dev-secret-change-me";
@@ -29,10 +29,12 @@ const logErr = (what) => (err) => console.error(`${what} failed:`, err.message);
 const saveUser = (u) => store.saveUser(u).catch(logErr("saveUser"));
 const addReport = (r) => store.addReport(r).catch(logErr("addReport"));
 
-const publicUser = (u) => ({ id: u.id, username: u.username, age: u.age, bio: u.bio });
+const photoUrl = (u) => (u.photoKey ? `/photos/${u.photoKey}.jpg` : null);
+const publicUser = (u) => ({ id: u.id, username: u.username, age: u.age, bio: u.bio, photo: photoUrl(u) });
 
 const app = express();
-app.use(express.json());
+const jsonBody = express.json();
+app.use((req, res, next) => (req.path === "/api/photo" ? next() : jsonBody(req, res, next))); // photo route sets its own larger limit
 app.use(express.static(path.join(__dirname, "public")));
 app.use("/vendor/livekit", express.static(path.join(__dirname, "node_modules/livekit-client/dist")));
 
@@ -78,6 +80,104 @@ app.post("/api/login", async (req, res) => {
 const sign = (u) => jwt.sign({ id: u.id, username: u.username }, JWT_SECRET, { expiresIn: "12h" });
 const userById = (id) => Object.values(users).find((u) => u.id === id);
 
+// ---------- Profile, photos, likes & matches ----------
+const swipes = () => store.getSwipes();
+const isLiked = (from, to) => swipes()[from]?.[to] === true;
+const isMatch = (a, b) => isLiked(a, b) && isLiked(b, a);
+const withStatus = (u) => ({ ...publicUser(u), online: online.has(u.id), busy: !!online.get(u.id)?.peer });
+
+function requireAuth(req, res, next) {
+  try {
+    const payload = jwt.verify((req.headers.authorization || "").replace(/^Bearer /, ""), JWT_SECRET);
+    const u = userById(payload.id);
+    if (!u || u.banned) return res.status(401).json({ error: "unauthorized" });
+    req.user = u;
+    next();
+  } catch {
+    res.status(401).json({ error: "unauthorized" });
+  }
+}
+
+app.get("/photos/:file", async (req, res) => {
+  const key = req.params.file.replace(/\.jpg$/, "");
+  const buf = await store.getPhoto(key).catch(() => null);
+  if (!buf) return res.status(404).end();
+  res.set({ "Content-Type": "image/jpeg", "Cache-Control": "public, max-age=31536000, immutable", "X-Content-Type-Options": "nosniff" });
+  res.send(buf);
+});
+
+const lastUpload = new Map();
+app.post("/api/photo", requireAuth, express.json({ limit: "900kb" }), async (req, res) => {
+  const u = req.user;
+  if (Date.now() - (lastUpload.get(u.id) || 0) < 3000) return res.status(429).json({ error: "Please wait a moment before uploading again." });
+  lastUpload.set(u.id, Date.now());
+  if (!scanner.ready()) return res.status(503).json({ error: "The safety check is still starting. Try again in a few seconds." });
+  const m = /^data:image\/(jpeg|png);base64,([A-Za-z0-9+/=]+)$/.exec(String(req.body?.image || ""));
+  if (!m) return res.status(400).json({ error: "Please upload a JPEG or PNG image." });
+  const raw = Buffer.from(m[2], "base64");
+  if (raw.length > 700 * 1024) return res.status(413).json({ error: "Photo is too large." });
+  const result = await scanner.processPhoto(raw).catch((err) => { console.error("processPhoto failed:", err.message); return { error: "Could not process that photo." }; });
+  if (result.error) {
+    if (result.score !== undefined) addReport({ at: new Date().toISOString(), offender: u.username, source: "photo-upload", details: { score: result.score } });
+    return res.status(422).json({ error: result.error });
+  }
+  const key = crypto.randomBytes(16).toString("hex");
+  try {
+    await store.savePhoto(u, key, result.jpeg);
+  } catch (err) {
+    console.error("savePhoto failed:", err.message);
+    return res.status(500).json({ error: "Could not save your photo." });
+  }
+  u.photoKey = key;
+  saveUser(u);
+  online.get(u.id)?.socket.emit("me", { ...publicUser(u), moderation: moderationReady() });
+  broadcastPresence();
+  res.json({ photo: photoUrl(u) });
+});
+
+app.post("/api/profile", requireAuth, (req, res) => {
+  req.user.bio = String(req.body?.bio || "").slice(0, 200);
+  saveUser(req.user);
+  online.get(req.user.id)?.socket.emit("me", { ...publicUser(req.user), moderation: moderationReady() });
+  broadcastPresence();
+  res.json({ bio: req.user.bio });
+});
+
+// People you haven't swiped on yet: online first, then random.
+app.get("/api/discover", requireAuth, (req, res) => {
+  const me = req.user;
+  if (!me.photoKey) return res.status(403).json({ error: "Add a profile photo first." });
+  const seen = swipes()[me.id] || {};
+  const pool = Object.values(users).filter((u) => u.id !== me.id && !u.banned && u.photoKey && !(u.id in seen));
+  pool.sort(() => Math.random() - 0.5);
+  pool.sort((a, b) => Number(online.has(b.id)) - Number(online.has(a.id)));
+  res.json({ users: pool.slice(0, 20).map(withStatus) });
+});
+
+app.post("/api/swipe", requireAuth, async (req, res) => {
+  const me = req.user;
+  if (!me.photoKey) return res.status(403).json({ error: "Add a profile photo first." });
+  const target = userById(String(req.body?.to || ""));
+  if (!target || target.banned || target.id === me.id || !target.photoKey) return res.status(404).json({ error: "User not found" });
+  const like = req.body?.like === true;
+  try {
+    await store.saveSwipe(me.id, target.id, like);
+  } catch (err) {
+    console.error("saveSwipe failed:", err.message);
+    return res.status(500).json({ error: "Could not save that. Please try again." });
+  }
+  const match = like && isLiked(target.id, me.id);
+  if (match) online.get(target.id)?.socket.emit("match", { user: withStatus(me) });
+  res.json({ match, user: match ? withStatus(target) : undefined });
+});
+
+app.get("/api/matches", requireAuth, (req, res) => {
+  const me = req.user;
+  const list = Object.values(users).filter((u) => !u.banned && u.photoKey && isMatch(me.id, u.id)).map(withStatus);
+  list.sort((a, b) => Number(b.online) - Number(a.online) || a.username.localeCompare(b.username));
+  res.json({ users: list });
+});
+
 // ---------- Realtime ----------
 const server = http.createServer(app);
 const io = new Server(server);
@@ -88,15 +188,16 @@ let waiting = null; // userId waiting for a random match
 const roomService = LK_CONFIGURED ? new RoomServiceClient(LK_URL.replace(/^ws/, "http"), LK_KEY, LK_SECRET) : null;
 
 // Moderation callbacks fire from the server-side video scanner, keyed by the publisher's user id.
+const scanner = createScanner(); // NSFW model, shared by live video and profile photos
 const moderator = LK_CONFIGURED
   ? createModerator({
-      url: LK_URL, apiKey: LK_KEY, apiSecret: LK_SECRET,
+      scanner, url: LK_URL, apiKey: LK_KEY, apiSecret: LK_SECRET,
       onViolation: (userId, score) => strike(userId, "server-scan", { score }),
       onSuspect: (userId) => setClean(userId, false),
       onClean: (userId) => setClean(userId, true),
     })
   : null;
-const moderationReady = () => !!moderator && moderator.ready();
+const moderationReady = () => !!moderator && scanner.ready();
 
 // Tell the viewer whether the other person's video has passed the server check.
 // The remote video stays blurred in the browser until this says it is clean.
@@ -120,7 +221,8 @@ io.use((socket, next) => {
 });
 
 function broadcastPresence() {
-  const list = [...online.entries()].map(([id, s]) => ({
+  // Only people with a profile photo are visible in the lobby.
+  const list = [...online.values()].filter((s) => s.user.photoKey).map((s) => ({
     ...publicUser(s.user),
     busy: !!s.peer,
   }));
@@ -208,6 +310,7 @@ io.on("connection", (socket) => {
   const state = () => online.get(me.id);
 
   socket.on("invite", ({ to }) => {
+    if (!me.photoKey) return socket.emit("need-photo");
     const target = online.get(to);
     if (!target || target.peer || state().peer || to === me.id) return socket.emit("invite-failed");
     target.socket.emit("invite", { from: publicUser(me) });
@@ -216,6 +319,7 @@ io.on("connection", (socket) => {
   socket.on("invite-decline", ({ to }) => online.get(to)?.socket.emit("invite-declined", { by: me.username }));
 
   socket.on("random", () => {
+    if (!me.photoKey) return socket.emit("need-photo");
     if (state().peer) return;
     if (waiting && waiting !== me.id && online.has(waiting) && !online.get(waiting).peer) {
       const other = waiting; waiting = null;
@@ -250,10 +354,8 @@ io.on("connection", (socket) => {
 store.init()
   .then(async () => {
     users = store.getUsers();
-    if (moderator) {
-      // Load the model before accepting calls; tell connected clients once it is ready.
-      moderator.init().then(() => io.emit("moderation", { ready: moderationReady() }));
-    }
+    // Load the model before accepting calls or photos; tell connected clients once it is ready.
+    scanner.init().then(() => io.emit("moderation", { ready: moderationReady() }));
     server.listen(PORT, () => console.log(`Flicker on http://localhost:${PORT}`));
   })
   .catch((err) => { console.error("Failed to start:", err); process.exit(1); });

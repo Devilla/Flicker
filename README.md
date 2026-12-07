@@ -4,6 +4,15 @@ Video dating app: sign up (18+), see who's online, invite someone or hit Random 
 
 Camera/mic need localhost or HTTPS. Open two browsers (or a normal + incognito window) to test. See "Run locally" below.
 
+## Profiles, photos, likes and matches
+- A profile photo is required to appear in the lobby, like people or start calls. The browser resizes the photo; the
+  server decodes it, rejects anything explicit (same NSFW model as video), and re-encodes it as a clean JPEG
+  (this strips hidden metadata such as GPS location). Photos are served from unguessable URLs.
+- **Discover**: a deck of people you haven't swiped on (online people first). Like or Pass.
+- **Match**: when two people like each other both get an "It's a match!" prompt (live if online) and see each
+  other under **Matches**, with one-tap video chat when the other person is online.
+- Photos are stored in Postgres (`users.photo`) or `data/photos/` locally; swipes in the `swipes` table / `data/swipes.json`.
+
 ## Safety check (server-side)
 Video is carried by a LiveKit media server (SFU). For every call, the Flicker server joins the room as a
 hidden participant, reads each person's video track and classifies a frame every ~1.5s with NSFWJS

@@ -21,10 +21,10 @@ const SCAN_MS = Number(process.env.MODERATION_SCAN_MS) || 1500; // one classifie
 const THRESHOLD = Number(process.env.NSFW_THRESHOLD) || 0.7;    // Porn + Hentai probability that counts as a hit
 const HITS_REQUIRED = Number(process.env.NSFW_HITS_REQUIRED) || 2; // consecutive hits before a violation
 
-function createModerator({ url, apiKey, apiSecret, onViolation, onSuspect, onClean }) {
+// Shared NSFW classifier. Used for live video frames and for uploaded profile photos.
+function createScanner() {
   let model = null;
   let loadError = null;
-  const rooms = new Map(); // roomName -> { room, stopped }
 
   async function init() {
     try {
@@ -38,18 +38,48 @@ function createModerator({ url, apiKey, apiSecret, onViolation, onSuspect, onCle
 
   const ready = () => !!model;
 
-  async function classifyFrame(frame) {
+  // Porn + Hentai probability for an RGB tensor.
+  async function score(rgb) {
+    const preds = await model.classify(rgb);
+    const p = Object.fromEntries(preds.map((x) => [x.className, x.probability]));
+    return (p.Porn || 0) + (p.Hentai || 0);
+  }
+
+  async function scoreFrame(frame) {
     const rgbFrame = frame.convert(VideoBufferType.RGB24);
     const { width, height, data } = rgbFrame;
     const rgb = tf.tidy(() => tf.tensor3d(new Uint8Array(data.buffer, data.byteOffset, width * height * 3), [height, width, 3], "int32"));
+    try { return await score(rgb); } finally { rgb.dispose(); }
+  }
+
+  // Validate + scan an uploaded photo. Returns a re-encoded JPEG (metadata such as EXIF/GPS is dropped).
+  async function processPhoto(buf, { threshold = THRESHOLD, minSide = 200 } = {}) {
+    let img;
     try {
-      const preds = await model.classify(rgb);
-      const p = Object.fromEntries(preds.map((x) => [x.className, x.probability]));
-      return (p.Porn || 0) + (p.Hentai || 0);
+      img = tf.node.decodeImage(new Uint8Array(buf), 3);
+    } catch {
+      return { error: "That file isn't a valid image." };
+    }
+    try {
+      if (img.rank !== 3) return { error: "Animated images aren't supported." };
+      const [h, w] = img.shape;
+      if (Math.min(h, w) < minSide) return { error: `Photo is too small (min ${minSide}px).` };
+      if (Math.max(h, w) > 4096) return { error: "Photo is too large." };
+      const s = await score(img);
+      if (s >= threshold) return { error: "This photo can't be used because it appears to contain explicit content.", score: s };
+      const jpeg = await tf.node.encodeJpeg(img, "rgb", 85);
+      return { jpeg: Buffer.from(jpeg), score: s };
     } finally {
-      rgb.dispose();
+      img.dispose();
     }
   }
+
+  return { init, ready, scoreFrame, processPhoto, get loadError() { return loadError; } };
+}
+
+function createModerator({ scanner, url, apiKey, apiSecret, onViolation, onSuspect, onClean }) {
+  const rooms = new Map(); // roomName -> { room, stopped }
+  const ready = () => scanner.ready();
 
   // Consume one participant's video track, scoring a frame every SCAN_MS.
   async function watchTrack(state, track, identity) {
@@ -61,7 +91,7 @@ function createModerator({ url, apiKey, apiSecret, onViolation, onSuspect, onCle
         if (busy || now - last < SCAN_MS) continue; // keep draining the stream, skip frames
         busy = true; last = now;
         try {
-          const score = await classifyFrame(ev.frame);
+          const score = await scanner.scoreFrame(ev.frame);
           if (score >= THRESHOLD) {
             hits += 1;
             onSuspect(identity, score);
@@ -101,7 +131,7 @@ function createModerator({ url, apiKey, apiSecret, onViolation, onSuspect, onCle
     try { await state.room.disconnect(); } catch { /* already gone */ }
   }
 
-  return { init, ready, join, leave, get loadError() { return loadError; } };
+  return { ready, join, leave };
 }
 
-module.exports = { createModerator };
+module.exports = { createScanner, createModerator };

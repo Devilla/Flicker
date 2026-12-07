@@ -56,12 +56,53 @@
     <button id="random-btn" disabled>Random match</button>
   </div>
   <p id="strike-msg" class="error" role="alert"></p>
-  <div class="section-title"><h2>Online now</h2><span id="online-count" class="count"></span></div>
-  <div id="users" class="grid"></div>
-  <div id="empty" class="empty">
-    <b>Nobody else is online yet</b><br>
-    <span class="note">Open the app in another window, or invite a friend. You can also try Random match.</span>
+  <div id="photo-banner" class="banner" hidden>
+    <span><b>Add a profile photo</b> to appear online, like people and start video chats.</span>
+    <button id="banner-btn" class="secondary" type="button">Add photo</button>
   </div>
+
+  <div class="subtabs" role="tablist">
+    <button data-tab="online" class="active" role="tab">Online now</button>
+    <button data-tab="discover" role="tab">Discover</button>
+    <button data-tab="matches" role="tab">Matches <span id="match-badge" class="badge" hidden></span></button>
+    <button data-tab="profile" role="tab">Profile</button>
+  </div>
+
+  <section id="pane-online" class="pane">
+    <div class="section-title"><h2>Online now</h2><span id="online-count" class="count"></span></div>
+    <div id="users" class="grid"></div>
+    <div id="empty" class="empty">
+      <b>Nobody else is online yet</b><br>
+      <span class="note">Open the app in another window, or invite a friend. You can also try Random match.</span>
+    </div>
+  </section>
+
+  <section id="pane-discover" class="pane" hidden>
+    <div id="deck"></div>
+  </section>
+
+  <section id="pane-matches" class="pane" hidden>
+    <div class="section-title"><h2>Your matches</h2><span id="matches-count" class="count"></span></div>
+    <div id="matches" class="grid"></div>
+    <div id="matches-empty" class="empty"><b>No matches yet</b><br><span class="note">When you and someone else like each other, they show up here.</span></div>
+  </section>
+
+  <section id="pane-profile" class="pane" hidden>
+    <div class="card profile">
+      <div id="profile-photo" class="profile-photo"></div>
+      <div class="profile-form">
+        <h2>Your profile</h2>
+        <p class="note">Clear, recent photos of you work best. Photos are checked automatically and explicit images are rejected.</p>
+        <input id="photo-input" type="file" accept="image/jpeg,image/png" hidden>
+        <button id="photo-btn" type="button">Upload photo</button>
+        <p id="photo-msg" class="error" role="alert"></p>
+        <label class="field" for="bio-edit">About you</label>
+        <textarea id="bio-edit" maxlength="200"></textarea>
+        <button id="bio-save" class="ghost" type="button">Save bio</button>
+        <p id="bio-msg" class="note"></p>
+      </div>
+    </div>
+  </section>
 </main>
 
 <!-- Call -->
@@ -82,6 +123,16 @@
   </div>
   <p class="note safety-line">Video is scanned on our servers for explicit content.</p>
 </main>
+
+<!-- Match modal -->
+<div id="match-modal" class="modal" hidden>
+  <div class="card">
+    <h2 class="match-title">It's a match!</h2>
+    <div class="match-faces"><span id="match-me"></span><span id="match-them"></span></div>
+    <p id="match-text"></p>
+    <div class="row"><button id="match-close" class="ghost">Keep browsing</button><button id="match-call">Video chat</button></div>
+  </div>
+</div>
 
 <!-- Invite modal -->
 <div id="invite-modal" class="modal" hidden>
