@@ -354,6 +354,7 @@ function cleanupCall() {
 }
 
 $("hangup-btn").onclick = () => socket.emit("hangup");
+$("next-btn").onclick = () => socket.emit("next");
 $("report-btn").onclick = () => {
   const reason = prompt("What's the problem? (optional)");
   if (reason !== null) socket.emit("report", { reason });

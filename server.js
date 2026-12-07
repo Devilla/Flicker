@@ -183,7 +183,26 @@ const server = http.createServer(app);
 const io = new Server(server);
 
 const online = new Map(); // userId -> { socket, user, peer, room, clean }
-let waiting = null; // userId waiting for a random match
+const queue = []; // userIds waiting for a random match, oldest first
+const skips = new Map(); // "idA|idB" -> time of last skip; those two aren't re-paired for a while
+const SKIP_COOLDOWN_MS = 10 * 60 * 1000;
+const pairKey = (a, b) => (a < b ? `${a}|${b}` : `${b}|${a}`);
+const recentlySkipped = (a, b) => Date.now() - (skips.get(pairKey(a, b)) || 0) < SKIP_COOLDOWN_MS;
+const dequeue = (id) => { const i = queue.indexOf(id); if (i !== -1) queue.splice(i, 1); };
+
+// Pair this user with the longest-waiting eligible person, or put them in the queue.
+function findRandom(userId) {
+  const me = online.get(userId);
+  if (!me || me.peer || !me.user.photoKey || queue.includes(userId)) return;
+  const idx = queue.findIndex((id) => id !== userId && online.get(id) && !online.get(id).peer && !recentlySkipped(userId, id));
+  if (idx !== -1) {
+    const [other] = queue.splice(idx, 1);
+    startCall(other, userId);
+  } else {
+    queue.push(userId);
+    me.socket.emit("waiting");
+  }
+}
 
 const roomService = LK_CONFIGURED ? new RoomServiceClient(LK_URL.replace(/^ws/, "http"), LK_KEY, LK_SECRET) : null;
 
@@ -229,7 +248,7 @@ function broadcastPresence() {
   io.emit("presence", list);
 }
 
-function endCall(userId, reason) {
+function endCall(userId, reason, peerReason = reason) {
   const me = online.get(userId);
   if (!me || !me.peer) return;
   const peerId = me.peer;
@@ -239,7 +258,7 @@ function endCall(userId, reason) {
   me.socket.emit("call-ended", { reason });
   if (peer) {
     peer.peer = null; peer.room = null; peer.clean = false;
-    peer.socket.emit("call-ended", { reason });
+    peer.socket.emit("call-ended", { reason: peerReason });
   }
   if (room) {
     moderator?.leave(room).catch(() => {});
@@ -320,16 +339,18 @@ io.on("connection", (socket) => {
 
   socket.on("random", () => {
     if (!me.photoKey) return socket.emit("need-photo");
-    if (state().peer) return;
-    if (waiting && waiting !== me.id && online.has(waiting) && !online.get(waiting).peer) {
-      const other = waiting; waiting = null;
-      startCall(other, me.id);
-    } else {
-      waiting = me.id;
-      socket.emit("waiting");
-    }
+    findRandom(me.id);
   });
-  socket.on("cancel-random", () => { if (waiting === me.id) waiting = null; });
+  socket.on("cancel-random", () => dequeue(me.id));
+
+  // "Next person": leave this call and start looking for someone new. Not paired with them again for a while.
+  socket.on("next", () => {
+    const peerId = state()?.peer;
+    if (!peerId) return;
+    skips.set(pairKey(me.id, peerId), Date.now());
+    endCall(me.id, "Looking for someone new…", "The other person moved on.");
+    findRandom(me.id);
+  });
 
   socket.on("hangup", () => endCall(me.id, "Call ended"));
 
@@ -342,7 +363,7 @@ io.on("connection", (socket) => {
   });
 
   socket.on("disconnect", () => {
-    if (waiting === me.id) waiting = null;
+    dequeue(me.id);
     if (online.get(me.id)?.socket === socket) {
       endCall(me.id, "The other user disconnected");
       online.delete(me.id);
