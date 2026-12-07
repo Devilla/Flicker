@@ -1,4 +1,4 @@
-# Spark Live (working name)
+# Flicker
 
 Video dating app: sign up (18+), see who's online, invite someone or hit Random match, and chat live over WebRTC.
 

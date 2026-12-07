@@ -1,5 +1,5 @@
 {
-  "name": "spark-live",
+  "name": "flicker",
   "version": "1.0.0",
   "description": "Live video dating app with AI NSFW safety checks",
   "scripts": {
