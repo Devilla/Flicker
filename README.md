@@ -2,31 +2,38 @@
 
 Video dating app: sign up (18+), see who's online, invite someone or hit Random match, and chat live over WebRTC.
 
-## Run
-    npm install
-    JWT_SECRET=some-long-random-string npm start   # http://localhost:3000
+Camera/mic need localhost or HTTPS. Open two browsers (or a normal + incognito window) to test. See "Run locally" below.
 
-Camera/mic need localhost or HTTPS. Open two browsers (or a normal + incognito window) to test.
-
-## Safety check
-- nsfwjs (TensorFlow.js) scans both your own camera and the incoming video every 1.5s.
-- The remote video is blurred until its first clean scan.
-- 2 consecutive hits -> call ends and the sender gets a strike; 3 strikes = permanent ban.
-- Calls are disabled until the model has loaded (fails closed).
-- Manual Report button; all strikes/reports are logged in data/reports.json.
+## Safety check (server-side)
+Video is carried by a LiveKit media server (SFU). For every call, the Flicker server joins the room as a
+hidden participant, reads each person's video track and classifies a frame every ~1.5s with NSFWJS
+(`moderator.js`). Because the server receives the media itself, a modified browser cannot skip the check.
+- The other person's video stays blurred until the server reports their stream is clean.
+- 2 consecutive explicit frames -> the call is ended for both people and the sender gets a strike;
+  3 strikes = permanent ban. Strikes and reports are stored (Postgres) and logged as `server-scan`.
+- Calls are refused until the model has loaded (fails closed), and when LiveKit isn't configured.
+- Manual Report button also logs to the reports table.
 
 ## Configuration (environment variables)
 - `JWT_SECRET` (required in production) - signs login tokens.
 - `DATABASE_URL` - Postgres connection string. Without it, users are stored in local JSON files (dev only).
-- TURN relay so calls connect through strict NATs - either `METERED_DOMAIN` + `METERED_API_KEY` (metered.ca),
-  or `TURN_URLS` (comma separated) + `TURN_USERNAME` + `TURN_CREDENTIAL` for your own coturn server.
+- `LIVEKIT_URL`, `LIVEKIT_API_KEY`, `LIVEKIT_API_SECRET` - required for video calls. Use a LiveKit Cloud project
+  (free tier available) or your own LiveKit server. LiveKit also provides TURN/NAT traversal.
+- Optional tuning: `NSFW_THRESHOLD` (default 0.7), `NSFW_HITS_REQUIRED` (default 2), `MODERATION_SCAN_MS` (default 1500).
+
+## Run locally
+    brew install livekit            # or see livekit.io for other installs
+    livekit-server --dev            # ws://localhost:7880, key "devkey", secret "secret"
+    LIVEKIT_URL=ws://localhost:7880 LIVEKIT_API_KEY=devkey LIVEKIT_API_SECRET=secret npm start
 
 ## Deploy (Render)
-Use the Blueprint in `render.yaml`: it creates the web service and a Postgres database and wires `DATABASE_URL`.
+`render.yaml` creates the web service and a Postgres database. The service needs ~0.8 GB RAM (NSFW model plus
+media stack), so it uses the Standard plan. Add the three LiveKit variables when Render prompts for them.
 Render's free Postgres expires after 30 days, so move to a paid plan before launch.
 
 ## Known limits
-- Checks run in the browser, so a tampered client can skip them. For real enforcement, move to an SFU
-  (LiveKit/mediasoup) and analyse frames server-side, or use a moderation API.
-- Without a TURN server (see Configuration) some users behind strict NATs won't connect.
-- No age verification beyond a self-declared age.
+- Moderation is only as good as the model: NSFWJS is ~90% accurate, so expect misses and false positives. For higher
+  accuracy swap `classifyFrame` in `moderator.js` for a hosted moderation API.
+- Only video is scanned; audio is not.
+- Age is self-declared. There is no real age verification.
+- A single server instance holds the live call state; scaling out needs shared state (e.g. Redis).

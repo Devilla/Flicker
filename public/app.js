@@ -1,12 +1,8 @@
 const $ = (id) => document.getElementById(id);
 const show = (id, on = true) => ($(id).hidden = !on);
 
-let socket, me, token, localStream, pc, model, currentPeer, scanTimers = [];
-let pendingCandidates = [], inCall = false, pendingInvite = null;
-const NSFW_THRESHOLD = 0.7;     // Porn + Hentai probability that counts as a hit
-const HITS_REQUIRED = 2;        // consecutive hits before reporting (reduces false positives)
-const SCAN_MS = 1500;
-let iceServers = [{ urls: "stun:stun.l.google.com:19302" }]; // replaced by /api/ice (adds TURN when configured)
+let socket, me, token, lkRoom, currentPeer, pendingInvite = null;
+let inCall = false, callsReady = false, lastPresence = [];
 
 function toast(msg, ms = 4000) {
   const t = $("toast"); t.textContent = msg; t.hidden = false;
@@ -39,43 +35,25 @@ $("auth-form").onsubmit = async (e) => {
 };
 
 // ---------------- Lobby ----------------
-async function enterLobby() {
+function enterLobby() {
   show("auth", false); show("lobby", true); show("logout-btn", true);
   connectSocket();
-  fetch("/api/ice", { headers: { Authorization: `Bearer ${token}` } })
-    .then((r) => (r.ok ? r.json() : null))
-    .then((d) => { if (d?.iceServers?.length) iceServers = d.iceServers; })
-    .catch(() => {});
-  try {
-    localStream = await navigator.mediaDevices.getUserMedia({ video: { width: 640, height: 480 }, audio: true });
-    $("local").srcObject = localStream;
-  } catch {
-    $("safety-status").textContent = "Camera and microphone access required";
-    $("safety-status").className = "pill bad";
-    return;
-  }
-  loadModel();
 }
 
-async function loadModel() {
-  try {
-    model = await nsfwjs.load();
-    $("safety-status").textContent = "Safety check active";
-    $("safety-status").className = "pill ok";
-    $("random-btn").disabled = false;
-    renderUsers(lastPresence);
-  } catch (err) {
-    console.error(err);
-    $("safety-status").textContent = "Safety check failed to load — calls disabled";
-    $("safety-status").className = "pill bad";
-  }
+function setCallsReady(ready) {
+  callsReady = ready;
+  const pill = $("safety-status");
+  pill.textContent = ready ? "Server-side safety check active" : "Safety check starting… calls unavailable";
+  pill.className = "pill " + (ready ? "ok" : "bad");
+  $("random-btn").disabled = !ready || inCall;
+  renderUsers(lastPresence);
 }
 
-let lastPresence = [];
 function avatarGradient(name) {
   let h = 0; for (const c of name) h = (h * 31 + c.charCodeAt(0)) % 360;
   return `linear-gradient(135deg, hsl(${h} 75% 58%), hsl(${(h + 50) % 360} 70% 48%))`;
 }
+
 function renderUsers(list) {
   lastPresence = list;
   const others = list.filter((u) => u.id !== me?.id);
@@ -97,7 +75,7 @@ function renderUsers(list) {
     const bio = document.createElement("p"); bio.textContent = u.bio || "No bio yet.";
     const btn = document.createElement("button");
     btn.textContent = u.busy ? "In a call" : "Start video chat";
-    btn.disabled = u.busy || !model || inCall;
+    btn.disabled = u.busy || !callsReady || inCall;
     btn.onclick = () => { socket.emit("invite", { to: u.id }); toast(`Invite sent to ${u.username}…`); };
     d.append(top, bio, btn);
     return d;
@@ -105,7 +83,8 @@ function renderUsers(list) {
 }
 
 $("random-btn").onclick = () => {
-  if ($("random-btn").dataset.waiting) { socket.emit("cancel-random"); delete $("random-btn").dataset.waiting; $("random-btn").textContent = "Random match"; return; }
+  const b = $("random-btn");
+  if (b.dataset.waiting) { socket.emit("cancel-random"); delete b.dataset.waiting; b.textContent = "Random match"; return; }
   socket.emit("random");
 };
 
@@ -113,19 +92,22 @@ $("random-btn").onclick = () => {
 function connectSocket() {
   socket = io({ auth: { token } });
   socket.on("connect_error", () => { sessionStorage.removeItem("token"); location.reload(); });
-  socket.on("me", (u) => { me = u; $("me").textContent = `${u.username}, ${u.age}`; renderUsers(lastPresence); });
+  socket.on("me", (u) => { me = u; $("me").textContent = `${u.username}, ${u.age}`; setCallsReady(!!u.moderation); });
+  socket.on("moderation", ({ ready }) => setCallsReady(!!ready));
   socket.on("presence", renderUsers);
   socket.on("waiting", () => { $("random-btn").dataset.waiting = "1"; $("random-btn").textContent = "Searching… tap to cancel"; });
   socket.on("invite", ({ from }) => {
-    if (!model || inCall || pendingInvite) return socket.emit("invite-decline", { to: from.id });
+    if (!callsReady || inCall || pendingInvite) return socket.emit("invite-decline", { to: from.id });
     pendingInvite = from;
     $("invite-text").textContent = `${from.username}, ${from.age} wants to video chat.`;
     show("invite-modal", true);
   });
   socket.on("invite-declined", ({ by }) => toast(`${by} declined.`));
   socket.on("invite-failed", () => toast("That user isn't available."));
-  socket.on("call-start", ({ peer, initiator }) => startCall(peer, initiator));
-  socket.on("signal", handleSignal);
+  socket.on("call-failed", ({ reason }) => toast(reason || "Could not start the call."));
+  socket.on("call-start", startCall);
+  socket.on("peer-verified", () => setRemoteBlur(false));
+  socket.on("peer-flagged", () => setRemoteBlur(true));
   socket.on("call-ended", ({ reason }) => { cleanupCall(); toast(reason || "Call ended"); });
   socket.on("strike", ({ strikes, max }) => { $("strike-msg").textContent = `Warning: inappropriate content detected (${strikes}/${max}). Reaching ${max} bans your account.`; });
   socket.on("banned", () => { cleanupCall(); sessionStorage.removeItem("token"); alert("Your account has been banned for sharing inappropriate content."); location.reload(); });
@@ -134,50 +116,52 @@ function connectSocket() {
 $("invite-accept").onclick = () => { show("invite-modal", false); socket.emit("invite-accept", { to: pendingInvite.id }); pendingInvite = null; };
 $("invite-decline").onclick = () => { show("invite-modal", false); socket.emit("invite-decline", { to: pendingInvite.id }); pendingInvite = null; };
 
-// ---------------- WebRTC ----------------
-async function startCall(peer, initiator) {
-  inCall = true; currentPeer = peer; pendingCandidates = [];
-  delete $("random-btn").dataset.waiting; $("random-btn").textContent = "Random match";
-  show("invite-modal", false); show("lobby", false); show("call", true);
-  $("remote-label").textContent = `${peer.username}, ${peer.age}`;
-  $("remote").classList.add("blurred"); $("blur-note").classList.remove("hidden");
-
-  pc = new RTCPeerConnection({ iceServers });
-  localStream.getTracks().forEach((t) => pc.addTrack(t, localStream));
-  pc.ontrack = (e) => { $("remote").srcObject = e.streams[0]; startScanning(); };
-  pc.onicecandidate = (e) => e.candidate && socket.emit("signal", { candidate: e.candidate });
-  pc.onconnectionstatechange = () => { if (["failed", "closed"].includes(pc?.connectionState)) socket.emit("hangup"); };
-
-  if (initiator) {
-    const offer = await pc.createOffer();
-    await pc.setLocalDescription(offer);
-    socket.emit("signal", { description: pc.localDescription });
-  }
+// ---------------- Call (LiveKit) ----------------
+function setRemoteBlur(blurred) {
+  $("remote").classList.toggle("blurred", blurred);
+  $("blur-note").classList.toggle("hidden", !blurred);
+  $("blur-note").textContent = "Running safety check…";
 }
 
-async function handleSignal({ description, candidate }) {
-  if (!pc) return;
-  if (description) {
-    await pc.setRemoteDescription(description);
-    for (const c of pendingCandidates) await pc.addIceCandidate(c);
-    pendingCandidates = [];
-    if (description.type === "offer") {
-      const answer = await pc.createAnswer();
-      await pc.setLocalDescription(answer);
-      socket.emit("signal", { description: pc.localDescription });
-    }
-  } else if (candidate) {
-    if (pc.remoteDescription) await pc.addIceCandidate(candidate); else pendingCandidates.push(candidate);
+async function startCall({ peer, url, token: lkToken }) {
+  inCall = true; currentPeer = peer;
+  const b = $("random-btn"); delete b.dataset.waiting; b.textContent = "Random match"; b.disabled = true;
+  show("invite-modal", false); show("lobby", false); show("call", true);
+  $("remote-label").textContent = `${peer.username}, ${peer.age}`;
+  setRemoteBlur(true); // stays blurred until the server confirms the stream is clean
+  $("mute-btn").textContent = "Mute"; $("cam-btn").textContent = "Camera off";
+
+  const { Room, RoomEvent, Track } = LivekitClient;
+  const room = new Room({ adaptiveStream: true });
+  lkRoom = room;
+  room.on(RoomEvent.TrackSubscribed, (track) => {
+    if (track.kind === Track.Kind.Video) track.attach($("remote"));
+    else document.body.appendChild(track.attach()); // remote audio
+  });
+  room.on(RoomEvent.TrackUnsubscribed, (track) => track.detach().forEach((el) => { if (el.tagName === "AUDIO") el.remove(); }));
+  room.on(RoomEvent.Disconnected, () => { if (lkRoom === room) socket.emit("hangup"); });
+
+  try {
+    await room.connect(url, lkToken);
+    await room.localParticipant.setMicrophoneEnabled(true);
+    await room.localParticipant.setCameraEnabled(true);
+    const camPub = room.localParticipant.getTrackPublication(Track.Source.Camera);
+    camPub?.track?.attach($("local"));
+  } catch (err) {
+    console.error(err);
+    toast("Couldn't start your camera or microphone. Check browser permissions.");
+    socket.emit("hangup");
   }
 }
 
 function cleanupCall() {
-  scanTimers.forEach(clearInterval); scanTimers = [];
-  if (pc) { pc.onconnectionstatechange = null; pc.close(); pc = null; }
-  $("remote").srcObject = null;
+  const room = lkRoom; lkRoom = null;
+  if (room) { room.removeAllListeners(); room.disconnect(); }
+  document.querySelectorAll("body > audio").forEach((el) => el.remove());
+  $("remote").srcObject = null; $("local").srcObject = null;
   inCall = false; currentPeer = null;
   show("call", false); show("lobby", true);
-  renderUsers(lastPresence);
+  setCallsReady(callsReady);
 }
 
 $("hangup-btn").onclick = () => socket.emit("hangup");
@@ -185,50 +169,25 @@ $("report-btn").onclick = () => {
   const reason = prompt("What's the problem? (optional)");
   if (reason !== null) socket.emit("report", { reason });
 };
-$("mute-btn").onclick = (e) => { const t = localStream.getAudioTracks()[0]; t.enabled = !t.enabled; e.target.textContent = t.enabled ? "Mute" : "Unmute"; };
-$("cam-btn").onclick = (e) => { const t = localStream.getVideoTracks()[0]; t.enabled = !t.enabled; e.target.textContent = t.enabled ? "Camera off" : "Camera on"; };
-
-// ---------------- NSFW moderation ----------------
-// Both sides scan: your own camera before it causes harm, and the incoming video as a second check.
-// The remote video stays blurred until its first clean scan.
-function nsfwScore(predictions) {
-  const p = Object.fromEntries(predictions.map((x) => [x.className, x.probability]));
-  return (p.Porn || 0) + (p.Hentai || 0);
-}
-
-function watch(videoEl, target) {
-  let hits = 0, busy = false, cleanScans = 0;
-  const id = setInterval(async () => {
-    if (busy || !model || videoEl.readyState < 2 || !videoEl.videoWidth) return;
-    busy = true;
-    try {
-      const score = nsfwScore(await model.classify(videoEl));
-      if (score >= NSFW_THRESHOLD) {
-        hits += 1; cleanScans = 0;
-        if (target === "peer") { $("remote").classList.add("blurred"); $("blur-note").classList.remove("hidden"); }
-        if (hits >= HITS_REQUIRED) { socket.emit("nsfw", { target, score }); hits = 0; }
-      } else {
-        hits = 0; cleanScans += 1;
-        if (target === "peer" && cleanScans >= 1) { $("remote").classList.remove("blurred"); $("blur-note").classList.add("hidden"); }
-      }
-    } catch (err) { console.error("scan failed", err); }
-    busy = false;
-  }, SCAN_MS);
-  scanTimers.push(id);
-}
-
-function startScanning() {
-  scanTimers.forEach(clearInterval); scanTimers = [];
-  watch($("local"), "self");
-  watch($("remote"), "peer");
-}
+$("mute-btn").onclick = async (e) => {
+  const lp = lkRoom?.localParticipant; if (!lp) return;
+  const on = !lp.isMicrophoneEnabled;
+  await lp.setMicrophoneEnabled(on);
+  e.target.textContent = on ? "Mute" : "Unmute";
+};
+$("cam-btn").onclick = async (e) => {
+  const lp = lkRoom?.localParticipant; if (!lp) return;
+  const on = !lp.isCameraEnabled;
+  await lp.setCameraEnabled(on);
+  if (on) lp.getTrackPublication(LivekitClient.Track.Source.Camera)?.track?.attach($("local"));
+  e.target.textContent = on ? "Camera off" : "Camera on";
+};
 
 // ---------------- Logout ----------------
 $("logout-btn").onclick = () => {
   try { socket?.emit("hangup"); } catch {}
   cleanupCall();
   socket?.disconnect();
-  localStream?.getTracks().forEach((t) => t.stop());
   sessionStorage.removeItem("token");
   location.reload();
 };

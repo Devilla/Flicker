@@ -1,10 +1,13 @@
 const express = require("express");
 const http = require("http");
 const path = require("path");
+const crypto = require("crypto");
 const bcrypt = require("bcryptjs");
 const jwt = require("jsonwebtoken");
 const { Server } = require("socket.io");
+const { AccessToken, RoomServiceClient } = require("livekit-server-sdk");
 const store = require("./store");
+const { createModerator } = require("./moderator");
 
 const PORT = process.env.PORT || 3000;
 const JWT_SECRET = process.env.JWT_SECRET || "dev-secret-change-me";
@@ -12,8 +15,16 @@ if (process.env.NODE_ENV === "production" && JWT_SECRET === "dev-secret-change-m
   console.error("JWT_SECRET must be set in production");
   process.exit(1);
 }
+
+// LiveKit carries the video (SFU). Our server also joins each call as a hidden moderator.
+const LK_URL = process.env.LIVEKIT_URL;             // e.g. wss://your-project.livekit.cloud or ws://localhost:7880
+const LK_KEY = process.env.LIVEKIT_API_KEY;
+const LK_SECRET = process.env.LIVEKIT_API_SECRET;
+const LK_CONFIGURED = !!(LK_URL && LK_KEY && LK_SECRET);
+if (!LK_CONFIGURED) console.warn("LIVEKIT_URL / LIVEKIT_API_KEY / LIVEKIT_API_SECRET not set: video calls are disabled.");
+
 const MAX_STRIKES = 3; // NSFW strikes before a permanent ban
-let users = {}; // username(lowercase) -> user; loaded from storage in main()
+let users = {}; // username(lowercase) -> user; loaded from storage at startup
 const logErr = (what) => (err) => console.error(`${what} failed:`, err.message);
 const saveUser = (u) => store.saveUser(u).catch(logErr("saveUser"));
 const addReport = (r) => store.addReport(r).catch(logErr("addReport"));
@@ -23,9 +34,7 @@ const publicUser = (u) => ({ id: u.id, username: u.username, age: u.age, bio: u.
 const app = express();
 app.use(express.json());
 app.use(express.static(path.join(__dirname, "public")));
-// Self-hosted browser bundles (TensorFlow.js + NSFW model) so nothing loads from a CDN.
-app.use("/vendor/nsfwjs", express.static(path.join(__dirname, "node_modules/nsfwjs/dist")));
-app.use("/vendor/tfjs", express.static(path.join(__dirname, "node_modules/@tensorflow/tfjs/dist")));
+app.use("/vendor/livekit", express.static(path.join(__dirname, "node_modules/livekit-client/dist")));
 
 // ---------- Auth ----------
 app.post("/api/signup", async (req, res) => {
@@ -69,49 +78,34 @@ app.post("/api/login", async (req, res) => {
 const sign = (u) => jwt.sign({ id: u.id, username: u.username }, JWT_SECRET, { expiresIn: "12h" });
 const userById = (id) => Object.values(users).find((u) => u.id === id);
 
-// ---------- ICE / TURN ----------
-// STUN alone fails for many users behind strict NATs. Configure a TURN service with either:
-//   METERED_DOMAIN + METERED_API_KEY   (fetches short-lived credentials from Metered), or
-//   TURN_URLS (comma separated) + TURN_USERNAME + TURN_CREDENTIAL   (any TURN server, e.g. coturn)
-let iceCache = { at: 0, servers: null };
-async function getIceServers() {
-  if (iceCache.servers && Date.now() - iceCache.at < 10 * 60 * 1000) return iceCache.servers;
-  let servers = [{ urls: "stun:stun.l.google.com:19302" }];
-  try {
-    if (process.env.METERED_DOMAIN && process.env.METERED_API_KEY) {
-      const r = await fetch(`https://${process.env.METERED_DOMAIN}/api/v1/turn/credentials?apiKey=${encodeURIComponent(process.env.METERED_API_KEY)}`);
-      if (!r.ok) throw new Error(`Metered responded ${r.status}`);
-      servers = await r.json();
-    } else if (process.env.TURN_URLS) {
-      servers.push({
-        urls: process.env.TURN_URLS.split(",").map((x) => x.trim()),
-        username: process.env.TURN_USERNAME,
-        credential: process.env.TURN_CREDENTIAL,
-      });
-    }
-  } catch (err) {
-    console.error("TURN setup failed, falling back to STUN only:", err.message);
-    return servers.length ? [{ urls: "stun:stun.l.google.com:19302" }] : servers;
-  }
-  iceCache = { at: Date.now(), servers };
-  return servers;
-}
-
-app.get("/api/ice", (req, res) => {
-  try {
-    jwt.verify((req.headers.authorization || "").replace(/^Bearer /, ""), JWT_SECRET);
-  } catch {
-    return res.status(401).json({ error: "unauthorized" });
-  }
-  getIceServers().then((iceServers) => res.json({ iceServers }));
-});
-
 // ---------- Realtime ----------
 const server = http.createServer(app);
 const io = new Server(server);
 
-const online = new Map(); // userId -> { socket, peer: userId|null }
+const online = new Map(); // userId -> { socket, user, peer, room, clean }
 let waiting = null; // userId waiting for a random match
+
+const roomService = LK_CONFIGURED ? new RoomServiceClient(LK_URL.replace(/^ws/, "http"), LK_KEY, LK_SECRET) : null;
+
+// Moderation callbacks fire from the server-side video scanner, keyed by the publisher's user id.
+const moderator = LK_CONFIGURED
+  ? createModerator({
+      url: LK_URL, apiKey: LK_KEY, apiSecret: LK_SECRET,
+      onViolation: (userId, score) => strike(userId, "server-scan", { score }),
+      onSuspect: (userId) => setClean(userId, false),
+      onClean: (userId) => setClean(userId, true),
+    })
+  : null;
+const moderationReady = () => !!moderator && moderator.ready();
+
+// Tell the viewer whether the other person's video has passed the server check.
+// The remote video stays blurred in the browser until this says it is clean.
+function setClean(publisherId, clean) {
+  const pub = online.get(publisherId);
+  if (!pub || !pub.peer || pub.clean === clean) return;
+  pub.clean = clean;
+  online.get(pub.peer)?.socket.emit(clean ? "peer-verified" : "peer-flagged");
+}
 
 io.use((socket, next) => {
   try {
@@ -138,44 +132,67 @@ function endCall(userId, reason) {
   if (!me || !me.peer) return;
   const peerId = me.peer;
   const peer = online.get(peerId);
-  me.peer = null;
+  const room = me.room;
+  me.peer = null; me.room = null; me.clean = false;
   me.socket.emit("call-ended", { reason });
   if (peer) {
-    peer.peer = null;
+    peer.peer = null; peer.room = null; peer.clean = false;
     peer.socket.emit("call-ended", { reason });
+  }
+  if (room) {
+    moderator?.leave(room).catch(() => {});
+    roomService?.deleteRoom(room).catch(() => {}); // kicks everyone out of the media room
   }
   broadcastPresence();
 }
 
-function startCall(callerId, calleeId) {
+async function mintToken(room, user) {
+  const at = new AccessToken(LK_KEY, LK_SECRET, { identity: user.id, name: user.username, ttl: "2h" });
+  at.addGrant({ room, roomJoin: true, canPublish: true, canSubscribe: true });
+  return at.toJwt();
+}
+
+async function startCall(callerId, calleeId) {
   const a = online.get(callerId), b = online.get(calleeId);
   if (!a || !b || a.peer || b.peer) return false;
-  a.peer = calleeId;
-  b.peer = callerId;
-  a.socket.emit("call-start", { peer: publicUser(b.user), initiator: true });
-  b.socket.emit("call-start", { peer: publicUser(a.user), initiator: false });
+  if (!LK_CONFIGURED || !moderationReady()) {
+    for (const x of [a, b]) x.socket.emit("call-failed", { reason: "Video calls are temporarily unavailable (safety check offline)." });
+    return false;
+  }
+  const room = "call-" + crypto.randomBytes(8).toString("hex");
+  a.peer = calleeId; b.peer = callerId; a.room = b.room = room; a.clean = b.clean = false;
   broadcastPresence();
+  try {
+    // The moderator must be in the room before either person publishes video.
+    await moderator.join(room);
+    const [ta, tb] = await Promise.all([mintToken(room, a.user), mintToken(room, b.user)]);
+    a.socket.emit("call-start", { peer: publicUser(b.user), url: LK_URL, token: ta });
+    b.socket.emit("call-start", { peer: publicUser(a.user), url: LK_URL, token: tb });
+  } catch (err) {
+    console.error("startCall failed:", err.message);
+    endCall(callerId, "Could not start the call. Please try again.");
+    return false;
+  }
   return true;
 }
 
 function strike(offenderId, source, details) {
   const u = userById(offenderId);
   if (!u) return;
+  const off = online.get(offenderId);
+  if (!off?.peer) return; // already out of the call; ignore late scan results
   u.strikes += 1;
   addReport({ at: new Date().toISOString(), offender: u.username, source, details });
-  const off = online.get(offenderId);
   if (u.strikes >= MAX_STRIKES) {
     u.banned = true;
     saveUser(u);
     endCall(offenderId, "A user was removed for sharing inappropriate content.");
-    if (off) {
-      off.socket.emit("banned");
-      off.socket.disconnect(true);
-    }
+    off.socket.emit("banned");
+    off.socket.disconnect(true);
   } else {
     saveUser(u);
     endCall(offenderId, `Call ended: inappropriate content detected (strike ${u.strikes}/${MAX_STRIKES}).`);
-    if (off) off.socket.emit("strike", { strikes: u.strikes, max: MAX_STRIKES });
+    off.socket.emit("strike", { strikes: u.strikes, max: MAX_STRIKES });
   }
 }
 
@@ -184,8 +201,8 @@ io.on("connection", (socket) => {
   // One session per account: drop any older one.
   const existing = online.get(me.id);
   if (existing) { endCall(me.id, "Signed in elsewhere"); existing.socket.disconnect(true); }
-  online.set(me.id, { socket, user: me, peer: null });
-  socket.emit("me", publicUser(me));
+  online.set(me.id, { socket, user: me, peer: null, room: null, clean: false });
+  socket.emit("me", { ...publicUser(me), moderation: moderationReady() });
   broadcastPresence();
 
   const state = () => online.get(me.id);
@@ -195,7 +212,7 @@ io.on("connection", (socket) => {
     if (!target || target.peer || state().peer || to === me.id) return socket.emit("invite-failed");
     target.socket.emit("invite", { from: publicUser(me) });
   });
-  socket.on("invite-accept", ({ to }) => { if (!startCall(to, me.id)) socket.emit("invite-failed"); });
+  socket.on("invite-accept", ({ to }) => { startCall(to, me.id).then((ok) => { if (!ok && !state()?.peer) socket.emit("invite-failed"); }); });
   socket.on("invite-decline", ({ to }) => online.get(to)?.socket.emit("invite-declined", { by: me.username }));
 
   socket.on("random", () => {
@@ -210,25 +227,7 @@ io.on("connection", (socket) => {
   });
   socket.on("cancel-random", () => { if (waiting === me.id) waiting = null; });
 
-  // WebRTC signalling relay (only to the current call partner)
-  socket.on("signal", (data) => {
-    const peerId = state()?.peer;
-    if (peerId) online.get(peerId)?.socket.emit("signal", data);
-  });
-
   socket.on("hangup", () => endCall(me.id, "Call ended"));
-
-  // NSFW detection reports from clients
-  const lastStrikeAt = new Map();
-  socket.on("nsfw", ({ target, score }) => {
-    const peerId = state()?.peer;
-    if (!peerId || typeof score !== "number" || score < 0.7) return;
-    const offender = target === "self" ? me.id : peerId;
-    const now = Date.now();
-    if (now - (lastStrikeAt.get(offender) || 0) < 10000) return; // one strike per burst
-    lastStrikeAt.set(offender, now);
-    strike(offender, target === "self" ? "self-scan" : `reported-by:${me.username}`, { score });
-  });
 
   socket.on("report", ({ reason }) => {
     const peerId = state()?.peer;
@@ -248,7 +247,13 @@ io.on("connection", (socket) => {
   });
 });
 
-store.init().then(() => {
-  users = store.getUsers();
-  server.listen(PORT, () => console.log(`Video dating app on http://localhost:${PORT}`));
-}).catch((err) => { console.error("Failed to start:", err); process.exit(1); });
+store.init()
+  .then(async () => {
+    users = store.getUsers();
+    if (moderator) {
+      // Load the model before accepting calls; tell connected clients once it is ready.
+      moderator.init().then(() => io.emit("moderation", { ready: moderationReady() }));
+    }
+    server.listen(PORT, () => console.log(`Flicker on http://localhost:${PORT}`));
+  })
+  .catch((err) => { console.error("Failed to start:", err); process.exit(1); });

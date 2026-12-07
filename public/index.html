@@ -52,7 +52,7 @@
 <!-- Lobby -->
 <main id="lobby" hidden>
   <div class="bar">
-    <span id="safety-status" class="pill">Loading safety check…</span>
+    <span id="safety-status" class="pill bad">Connecting…</span>
     <button id="random-btn" disabled>Random match</button>
   </div>
   <p id="strike-msg" class="error" role="alert"></p>
@@ -80,7 +80,7 @@
     <button id="report-btn" class="warn">Report</button>
     <button id="hangup-btn" class="danger">End call</button>
   </div>
-  <p class="note safety-line">Video is scanned automatically for explicit content.</p>
+  <p class="note safety-line">Video is scanned on our servers for explicit content.</p>
 </main>
 
 <!-- Invite modal -->
@@ -92,10 +92,7 @@
 <div id="toast" class="toast" hidden role="status"></div>
 
 <script src="/socket.io/socket.io.js"></script>
-<script src="/vendor/tfjs/tf.min.js"></script>
-<script src="/vendor/nsfwjs/models/mobilenet_v2/model.min.js"></script>
-<script src="/vendor/nsfwjs/models/mobilenet_v2/group1-shard1of1.min.js"></script>
-<script src="/vendor/nsfwjs/browser/nsfwjs.min.js"></script>
+<script src="/vendor/livekit/livekit-client.umd.js"></script>
 <script src="app.js"></script>
 </body>
 </html>
