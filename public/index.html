@@ -1,0 +1,101 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark light">
+<title>Spark Live</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='9' fill='%23ff4f81'/%3E%3Cpath d='M16 24s-7-4.4-7-9.6A4.1 4.1 0 0 1 16 12a4.1 4.1 0 0 1 7 2.4C23 19.600 16 24 16 24z' fill='%23fff'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header>
+  <div class="brand">
+    <svg viewBox="0 0 32 32" aria-hidden="true"><defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#ff4f81"/><stop offset="1" stop-color="#8b5cf6"/></linearGradient></defs><rect width="32" height="32" rx="9" fill="url(#g)"/><path d="M16 24s-7-4.4-7-9.6A4.1 4.1 0 0 1 16 12a4.1 4.1 0 0 1 7 2.4C23 19.6 16 24 16 24z" fill="#fff"/></svg>
+    <span>Spark Live</span>
+  </div>
+  <div class="user-box"><span id="me"></span><button id="logout-btn" class="secondary" hidden>Log out</button></div>
+</header>
+
+<!-- Auth -->
+<main id="auth">
+  <section class="hero">
+    <h2>Meet someone <em>face to face</em>, live.</h2>
+    <p>Skip the endless swiping. See who's online right now and start a real video conversation in seconds.</p>
+    <ul class="features">
+      <li><span class="ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="6" width="14" height="12" rx="3"/><path d="m22 8-6 4 6 4z"/></svg></span><div><b>Live video chat</b>Peer-to-peer calls with no downloads.</div></li>
+      <li><span class="ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3 4 6v6c0 5 3.400 8.200 8 9 4.600-.8 8-4 8-9V6z"/><path d="m9 12 2 2 4-4"/></svg></span><div><b>AI safety check</b>Explicit video is detected automatically and the call is ended.</div></li>
+      <li><span class="ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg></span><div><b>Online now</b>See who is available and connect instantly.</div></li>
+    </ul>
+  </section>
+
+  <section class="card">
+    <div class="tabs"><button id="tab-login" class="active" type="button">Log in</button><button id="tab-signup" type="button">Sign up</button></div>
+    <form id="auth-form">
+      <label class="field" for="username">Username</label>
+      <input id="username" placeholder="your_username" autocomplete="username" required>
+      <label class="field" for="password">Password</label>
+      <input id="password" type="password" placeholder="At least 8 characters" autocomplete="current-password" required>
+      <div id="signup-only" hidden>
+        <label class="field" for="age">Age</label>
+        <input id="age" type="number" min="18" placeholder="Must be 18 or older">
+        <label class="field" for="bio">About you</label>
+        <textarea id="bio" maxlength="200" placeholder="A line or two about yourself"></textarea>
+      </div>
+      <button type="submit" id="auth-submit">Log in</button>
+      <p id="auth-error" class="error" role="alert"></p>
+    </form>
+    <p class="note">18+ only. Live video is checked by an AI safety filter. Sharing explicit content ends the call, and repeat offences are banned.</p>
+  </section>
+</main>
+
+<!-- Lobby -->
+<main id="lobby" hidden>
+  <div class="bar">
+    <span id="safety-status" class="pill">Loading safety check…</span>
+    <button id="random-btn" disabled>Random match</button>
+  </div>
+  <p id="strike-msg" class="error" role="alert"></p>
+  <div class="section-title"><h2>Online now</h2><span id="online-count" class="count"></span></div>
+  <div id="users" class="grid"></div>
+  <div id="empty" class="empty">
+    <b>Nobody else is online yet</b><br>
+    <span class="note">Open the app in another window, or invite a friend. You can also try Random match.</span>
+  </div>
+</main>
+
+<!-- Call -->
+<main id="call" hidden>
+  <div class="videos">
+    <div class="remote-wrap">
+      <video id="remote" autoplay playsinline class="blurred"></video>
+      <div id="remote-label" class="label"></div>
+      <div id="blur-note" class="blur-note">Running safety check…</div>
+    </div>
+    <video id="local" autoplay playsinline muted></video>
+  </div>
+  <div class="controls">
+    <button id="mute-btn" class="ghost">Mute</button>
+    <button id="cam-btn" class="ghost">Camera off</button>
+    <button id="report-btn" class="warn">Report</button>
+    <button id="hangup-btn" class="danger">End call</button>
+  </div>
+  <p class="note safety-line">Video is scanned automatically for explicit content.</p>
+</main>
+
+<!-- Invite modal -->
+<div id="invite-modal" class="modal" hidden>
+  <div class="card"><p id="invite-text"></p>
+    <div class="row"><button id="invite-decline" class="ghost">Decline</button><button id="invite-accept">Accept</button></div>
+  </div>
+</div>
+<div id="toast" class="toast" hidden role="status"></div>
+
+<script src="/socket.io/socket.io.js"></script>
+<script src="/vendor/tfjs/tf.min.js"></script>
+<script src="/vendor/nsfwjs/models/mobilenet_v2/model.min.js"></script>
+<script src="/vendor/nsfwjs/models/mobilenet_v2/group1-shard1of1.min.js"></script>
+<script src="/vendor/nsfwjs/browser/nsfwjs.min.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
