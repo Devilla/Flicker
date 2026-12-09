@@ -28,3 +28,6 @@ services:
         sync: false
       - key: LIVEKIT_API_SECRET
         sync: false
+      # Google Cloud Console > APIs & Services > Credentials > OAuth client ID (Web).
+      - key: GOOGLE_CLIENT_ID
+        sync: false

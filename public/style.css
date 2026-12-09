@@ -145,3 +145,7 @@ form > button[type=submit] { width: 100%; padding: 12px; margin-top: 4px; }
 .match-faces .avatar { width: 88px; height: 88px; font-size: 2rem; border: 3px solid var(--surface); }
 .match-faces .avatar + .avatar, .match-faces span + span { margin-left: -14px; }
 @media (max-width: 640px) { .profile { grid-template-columns: 1fr; } .profile-photo { max-width: 240px; } }
+
+.or { display: flex; align-items: center; gap: 10px; margin: 18px 0 12px; color: #8a8fa3; font-size: 13px; }
+.or::before, .or::after { content: ""; flex: 1; height: 1px; background: currentColor; opacity: .3; }
+#google-btn { display: flex; justify-content: center; }

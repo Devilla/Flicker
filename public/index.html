@@ -45,6 +45,21 @@
       <button type="submit" id="auth-submit">Log in</button>
       <p id="auth-error" class="error" role="alert"></p>
     </form>
+    <div id="google-wrap" hidden>
+      <div class="or"><span>or</span></div>
+      <div id="google-btn"></div>
+    </div>
+    <form id="google-profile" hidden>
+      <p class="note">Almost there. Choose a username and confirm your age.</p>
+      <label class="field" for="g-username">Username</label>
+      <input id="g-username" required>
+      <label class="field" for="g-age">Age</label>
+      <input id="g-age" type="number" min="18" placeholder="Must be 18 or older" required>
+      <label class="field" for="g-bio">About you</label>
+      <textarea id="g-bio" maxlength="200" placeholder="A line or two about yourself"></textarea>
+      <button type="submit">Continue</button>
+      <p id="g-error" class="error" role="alert"></p>
+    </form>
     <p class="note">18+ only. Live video is checked by an AI safety filter. Sharing explicit content ends the call, and repeat offences are banned.</p>
   </section>
 </main>

@@ -1,3 +1,5 @@
+// Load .env for local dev (real env vars still win; absent on Render).
+try { process.loadEnvFile(); } catch {}
 const express = require("express");
 const http = require("http");
 const path = require("path");
@@ -5,6 +7,7 @@ const crypto = require("crypto");
 const bcrypt = require("bcryptjs");
 const jwt = require("jsonwebtoken");
 const { Server } = require("socket.io");
+const { OAuth2Client } = require("google-auth-library");
 const { AccessToken, RoomServiceClient } = require("livekit-server-sdk");
 const store = require("./store");
 const { createScanner, createModerator } = require("./moderator");
@@ -22,6 +25,9 @@ const LK_KEY = process.env.LIVEKIT_API_KEY;
 const LK_SECRET = process.env.LIVEKIT_API_SECRET;
 const LK_CONFIGURED = !!(LK_URL && LK_KEY && LK_SECRET);
 if (!LK_CONFIGURED) console.warn("LIVEKIT_URL / LIVEKIT_API_KEY / LIVEKIT_API_SECRET not set: video calls are disabled.");
+
+const GOOGLE_CLIENT_ID = process.env.GOOGLE_CLIENT_ID;
+const googleClient = GOOGLE_CLIENT_ID ? new OAuth2Client(GOOGLE_CLIENT_ID) : null;
 
 const MAX_STRIKES = 3; // NSFW strikes before a permanent ban
 let users = {}; // username(lowercase) -> user; loaded from storage at startup
@@ -71,8 +77,49 @@ app.post("/api/signup", async (req, res) => {
 app.post("/api/login", async (req, res) => {
   const { username, password } = req.body || {};
   const u = users[String(username || "").toLowerCase()];
-  if (!u || !(await bcrypt.compare(String(password || ""), u.passwordHash)))
+  if (!u || !u.passwordHash || !(await bcrypt.compare(String(password || ""), u.passwordHash)))
     return res.status(401).json({ error: "Invalid username or password" });
+  if (u.banned) return res.status(403).json({ error: "This account is banned for violating content rules" });
+  res.json({ token: sign(u), user: publicUser(u) });
+});
+
+app.get("/api/config", (req, res) => res.json({ googleClientId: GOOGLE_CLIENT_ID || null }));
+
+// Sign in with Google: the browser sends the Google ID token; we verify it server-side.
+app.post("/api/google", async (req, res) => {
+  if (!googleClient) return res.status(503).json({ error: "Google sign-in is not configured" });
+  const { credential, username, age, bio } = req.body || {};
+  let g;
+  try {
+    const ticket = await googleClient.verifyIdToken({ idToken: String(credential || ""), audience: GOOGLE_CLIENT_ID });
+    g = ticket.getPayload();
+  } catch {
+    return res.status(401).json({ error: "Google sign-in failed" });
+  }
+  let u = Object.values(users).find((x) => x.googleSub === g.sub);
+  if (!u) {
+    // First time: we still need a username and a confirmed age (18+).
+    const base = String(g.given_name || g.email || "user").split("@")[0].replace(/[^a-zA-Z0-9_]/g, "").slice(0, 16) || "user";
+    if (!username || !age) return res.json({ needsProfile: true, suggestedUsername: base });
+    if (!/^[a-zA-Z0-9_]{3,20}$/.test(username))
+      return res.status(400).json({ error: "Username: 3-20 letters, numbers or _" });
+    const ageNum = parseInt(age, 10);
+    if (!ageNum || ageNum < 18) return res.status(400).json({ error: "You must be 18 or older" });
+    const key = username.toLowerCase();
+    if (users[key]) return res.status(409).json({ error: "Username already taken" });
+    u = users[key] = {
+      id: "u" + Date.now().toString(36) + Math.random().toString(36).slice(2, 6),
+      username, passwordHash: null, googleSub: g.sub, age: ageNum,
+      bio: String(bio || "").slice(0, 200), strikes: 0, banned: false,
+    };
+    try {
+      await store.saveUser(u);
+    } catch (err) {
+      delete users[key];
+      console.error("google signup save failed:", err.message);
+      return res.status(500).json({ error: "Could not create account, please try again" });
+    }
+  }
   if (u.banned) return res.status(403).json({ error: "This account is banned for violating content rules" });
   res.json({ token: sign(u), user: publicUser(u) });
 });

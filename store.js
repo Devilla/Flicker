@@ -37,6 +37,9 @@ async function init() {
         banned BOOLEAN NOT NULL DEFAULT FALSE,
         created_at TIMESTAMPTZ NOT NULL DEFAULT now()
       );
+      ALTER TABLE users ALTER COLUMN password_hash DROP NOT NULL;
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS google_sub TEXT;
+      CREATE UNIQUE INDEX IF NOT EXISTS users_google_sub_idx ON users (google_sub) WHERE google_sub IS NOT NULL;
       ALTER TABLE users ADD COLUMN IF NOT EXISTS photo_key TEXT;
       ALTER TABLE users ADD COLUMN IF NOT EXISTS photo BYTEA;
       CREATE UNIQUE INDEX IF NOT EXISTS users_photo_key_idx ON users (photo_key) WHERE photo_key IS NOT NULL;
@@ -54,10 +57,10 @@ async function init() {
         source TEXT,
         details JSONB
       );`);
-    const { rows } = await pool.query("SELECT id, username, username_lower, password_hash, age, bio, strikes, banned, photo_key FROM users");
+    const { rows } = await pool.query("SELECT id, username, username_lower, password_hash, age, bio, strikes, banned, photo_key, google_sub FROM users");
     users = {};
     for (const r of rows)
-      users[r.username_lower] = { id: r.id, username: r.username, passwordHash: r.password_hash, age: r.age, bio: r.bio, strikes: r.strikes, banned: r.banned, photoKey: r.photo_key || null };
+      users[r.username_lower] = { id: r.id, username: r.username, passwordHash: r.password_hash, age: r.age, bio: r.bio, strikes: r.strikes, banned: r.banned, photoKey: r.photo_key || null, googleSub: r.google_sub || null };
     swipes = {};
     for (const r of (await pool.query("SELECT from_id, to_id, liked FROM swipes")).rows) (swipes[r.from_id] ||= {})[r.to_id] = r.liked;
     console.log(`Storage: Postgres (${rows.length} users)`);
@@ -77,10 +80,10 @@ const getUsers = () => users;
 async function saveUser(u) {
   if (!pool) return writeJson(USERS_FILE, users);
   await pool.query(
-    `INSERT INTO users (id, username, username_lower, password_hash, age, bio, strikes, banned)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
+    `INSERT INTO users (id, username, username_lower, password_hash, age, bio, strikes, banned, google_sub)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
      ON CONFLICT (id) DO UPDATE SET strikes = EXCLUDED.strikes, banned = EXCLUDED.banned, bio = EXCLUDED.bio`,
-    [u.id, u.username, u.username.toLowerCase(), u.passwordHash, u.age, u.bio, u.strikes, u.banned]
+    [u.id, u.username, u.username.toLowerCase(), u.passwordHash, u.age, u.bio, u.strikes, u.banned, u.googleSub || null]
   );
 }
 

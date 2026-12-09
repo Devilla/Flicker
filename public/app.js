@@ -45,6 +45,40 @@ $("auth-form").onsubmit = async (e) => {
   enterLobby();
 };
 
+// ---- Sign in with Google ----
+let googleCredential = null;
+async function googleAuth(extra = {}) {
+  const res = await fetch("/api/google", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ credential: googleCredential, ...extra }) });
+  const data = await res.json();
+  if (!res.ok) { $(extra.username ? "g-error" : "auth-error").textContent = data.error || "Google sign-in failed"; return; }
+  if (data.needsProfile) {
+    $("auth-form").hidden = true; $("google-wrap").hidden = true; document.querySelector(".tabs").hidden = true;
+    $("g-username").value = data.suggestedUsername; show("google-profile", true);
+    return;
+  }
+  token = data.token;
+  sessionStorage.setItem("token", token);
+  enterLobby();
+}
+$("google-profile").onsubmit = (e) => {
+  e.preventDefault();
+  googleAuth({ username: $("g-username").value.trim(), age: $("g-age").value, bio: $("g-bio").value });
+};
+(async function initGoogle() {
+  try {
+    const { googleClientId } = await (await fetch("/api/config")).json();
+    if (!googleClientId) return;
+    await new Promise((resolve, reject) => {
+      const s = document.createElement("script");
+      s.src = "https://accounts.google.com/gsi/client"; s.async = true; s.onload = resolve; s.onerror = reject;
+      document.head.append(s);
+    });
+    google.accounts.id.initialize({ client_id: googleClientId, callback: (r) => { googleCredential = r.credential; googleAuth(); } });
+    google.accounts.id.renderButton($("google-btn"), { theme: "outline", size: "large", text: "continue_with", width: 300 });
+    $("google-wrap").hidden = false;
+  } catch { /* Google unavailable: password login still works */ }
+})();
+
 // ---------------- Avatars ----------------
 function avatarGradient(name) {
   let h = 0; for (const c of name) h = (h * 31 + c.charCodeAt(0)) % 360;
